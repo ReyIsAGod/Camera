@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-17
+### Added
+- QR code scanning in a new Scan tab, powered by ZXing with no Google services required
+- Links opened from a scanned code now fall back to the browser when no app handles them
+
 ## [1.5.0] - 2026-01-30
 ### Added
 - Added support for custom fonts
