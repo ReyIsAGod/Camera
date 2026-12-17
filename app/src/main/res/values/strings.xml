@@ -42,6 +42,16 @@
     <string name="front_camera">Front camera resolutions</string>
     <string name="photo">Photo</string>
     <string name="video">Video</string>
+    <string name="scan">Scan</string>
+    <string name="qr_scan_hint">Point the camera at a QR code</string>
+    <string name="qr_result_open">Open</string>
+    <string name="qr_result_copy">Copy</string>
+    <string name="qr_result_share">Share</string>
+    <string name="qr_result_scan_again">Scan again</string>
+    <string name="qr_result_copied">Copied to clipboard</string>
+    <string name="qr_result_clip_label">QR code</string>
+    <string name="qr_result_no_app">No app found to open this content</string>
+    <string name="qr_result_no_browser">No browser found to open this link</string>
     <string name="focus_before_capture">Focus before capture</string>
     <string name="volume_buttons_as_shutter">Use volume buttons as shutter</string>
     <string name="turn_flash_off_at_startup">Turn flash off at startup</string>

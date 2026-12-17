@@ -1,8 +1,10 @@
 package org.fossify.camera.interfaces
 
+import org.fossify.camera.models.CameraMode
+
 interface MyPreview {
 
-    fun isInPhotoMode(): Boolean
+    fun getCameraMode(): CameraMode
 
     fun setFlashlightState(state: Int)
 
@@ -17,6 +19,8 @@ interface MyPreview {
     fun initPhotoMode()
 
     fun initVideoMode()
+
+    fun initQrMode()
 
     fun showChangeResolution()
 }

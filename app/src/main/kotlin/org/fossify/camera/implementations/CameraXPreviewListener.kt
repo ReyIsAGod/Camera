@@ -2,11 +2,14 @@ package org.fossify.camera.implementations
 
 import android.graphics.Bitmap
 import android.net.Uri
+import org.fossify.camera.models.QrScanResult
 import org.fossify.camera.models.ResolutionOption
 
 interface CameraXPreviewListener {
     fun onInitPhotoMode()
     fun onInitVideoMode()
+    fun onInitQrMode()
+    fun onQrCodeScanned(result: QrScanResult)
     fun setCameraAvailable(available: Boolean) {}
     fun setHasFrontAndBackCamera(hasFrontAndBack: Boolean)
     fun setFlashAvailable(available: Boolean)

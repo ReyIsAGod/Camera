@@ -29,6 +29,7 @@ import androidx.camera.core.ImageCapture.FLASH_MODE_AUTO
 import androidx.camera.core.ImageCapture.FLASH_MODE_OFF
 import androidx.camera.core.ImageCapture.FLASH_MODE_ON
 import androidx.camera.core.ImageCapture.Metadata
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture.OnImageCapturedCallback
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -80,9 +81,11 @@ import org.fossify.camera.helpers.MediaOutputHelper
 import org.fossify.camera.helpers.MediaSizeStore
 import org.fossify.camera.helpers.MediaSoundHelper
 import org.fossify.camera.helpers.PinchToZoomOnScaleGestureListener
+import org.fossify.camera.helpers.QrCodeAnalyzer
 import org.fossify.camera.helpers.SimpleLocationManager
 import org.fossify.camera.helpers.VideoQualityManager
 import org.fossify.camera.interfaces.MyPreview
+import org.fossify.camera.models.CameraMode
 import org.fossify.camera.models.CaptureMode
 import org.fossify.camera.models.MediaOutput
 import org.fossify.camera.models.MySize
@@ -91,6 +94,7 @@ import org.fossify.commons.activities.BaseSimpleActivity
 import org.fossify.commons.extensions.toast
 import org.fossify.commons.helpers.PERMISSION_ACCESS_FINE_LOCATION
 import org.fossify.commons.helpers.ensureBackgroundThread
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 class CameraXPreview(
@@ -109,6 +113,8 @@ class CameraXPreview(
         private const val AF_SIZE = 1.0f / 6.0f
         private const val AE_SIZE = AF_SIZE * 1.5f
         private const val CAMERA_MODE_SWITCH_WAIT_TIME = 500L
+        private const val QR_ANALYSIS_WIDTH = 1280
+        private const val QR_ANALYSIS_HEIGHT = 720
     }
 
     private val config = activity.config
@@ -120,6 +126,10 @@ class CameraXPreview(
     private val videoQualityManager = VideoQualityManager(activity)
     private val imageQualityManager = ImageQualityManager(activity)
     private val mediaSizeStore = MediaSizeStore(config)
+    private val qrAnalysisExecutor = Executors.newSingleThreadExecutor()
+    private val qrCodeAnalyzer = QrCodeAnalyzer { result ->
+        mainExecutor.execute { listener.onQrCodeScanned(result) }
+    }
 
     private val orientationEventListener =
         object : OrientationEventListener(activity, SensorManager.SENSOR_DELAY_NORMAL) {
@@ -140,6 +150,7 @@ class CameraXPreview(
                     preview?.targetRotation = rotation
                     imageCapture?.targetRotation = rotation
                     videoCapture?.targetRotation = rotation
+                    imageAnalysis?.targetRotation = rotation
                     lastRotation = rotation
                 }
             }
@@ -147,7 +158,7 @@ class CameraXPreview(
     private val cameraHandler = Handler(Looper.getMainLooper())
     private val photoModeRunnable = Runnable {
         if (imageCapture == null) {
-            isPhotoCapture = true
+            cameraMode = CameraMode.PHOTO
             if (!isThirdPartyIntent) { // we don't want to store the state for 3rd party intents
                 config.initPhotoMode = true
             }
@@ -158,7 +169,7 @@ class CameraXPreview(
     }
     private val videoModeRunnable = Runnable {
         if (videoCapture == null) {
-            isPhotoCapture = false
+            cameraMode = CameraMode.VIDEO
             if (!isThirdPartyIntent) { // we don't want to store the state for 3rd party intents
                 config.initPhotoMode = false
             }
@@ -167,17 +178,32 @@ class CameraXPreview(
             listener.onInitVideoMode()
         }
     }
+    private val qrModeRunnable = Runnable {
+        if (imageAnalysis == null) {
+            cameraMode = CameraMode.QR_SCAN
+            // Leave the persisted photo/video preference untouched: QR scanning is a mode
+            // entered on demand, never the mode restored at the next app start.
+            qrCodeAnalyzer.reset()
+            startCamera()
+        } else {
+            // Already in QR mode (e.g. "Scan again" after a result was shown): re-arm the
+            // analyzer so the next code in view is reported again.
+            qrCodeAnalyzer.reset()
+            listener.onInitQrMode()
+        }
+    }
 
     private var preview: Preview? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
+    private var imageAnalysis: ImageAnalysis? = null
     private var camera: Camera? = null
     private var currentRecording: Recording? = null
     private var recordingState: VideoRecordEvent? = null
     private var cameraSelector = config.lastUsedCameraLens.toCameraSelector()
     private var flashMode = FLASH_MODE_OFF
-    private var isPhotoCapture = initInPhotoMode
+    private var cameraMode = if (initInPhotoMode) CameraMode.PHOTO else CameraMode.VIDEO
     private var lastRotation = 0
     private var lastCameraStartTime = 0L
     private var simpleLocationManager: SimpleLocationManager? = null
@@ -212,15 +238,22 @@ class CameraXPreview(
         val cameraProvider =
             cameraProvider ?: throw IllegalStateException("Camera initialization failed.")
 
-        val resolution = if (isPhotoCapture) {
-            imageQualityManager.getUserSelectedResolution(cameraSelector).also {
-                listener.displaySelectedResolution(it.toResolutionOption())
+        val resolution = when (cameraMode) {
+            CameraMode.PHOTO -> {
+                imageQualityManager.getUserSelectedResolution(cameraSelector).also {
+                    listener.displaySelectedResolution(it.toResolutionOption())
+                }
             }
-        } else {
-            val selectedQuality = videoQualityManager.getUserSelectedQuality(cameraSelector).also {
-                listener.displaySelectedResolution(it.toResolutionOption())
+
+            CameraMode.VIDEO -> {
+                val selectedQuality =
+                    videoQualityManager.getUserSelectedQuality(cameraSelector).also {
+                        listener.displaySelectedResolution(it.toResolutionOption())
+                    }
+                MySize(selectedQuality.width, selectedQuality.height)
             }
-            MySize(selectedQuality.width, selectedQuality.height)
+
+            CameraMode.QR_SCAN -> MySize(QR_ANALYSIS_WIDTH, QR_ANALYSIS_HEIGHT)
         }
 
         listener.adjustPreviewView(resolution.requiresCentering())
@@ -274,17 +307,37 @@ class CameraXPreview(
     }
 
     private fun getCaptureUseCase(resolution: Size, rotation: Int): UseCase {
-        return if (isPhotoCapture) {
-            buildImageCapture(resolution, rotation).also {
+        return when (cameraMode) {
+            CameraMode.PHOTO -> buildImageCapture(resolution, rotation).also {
                 imageCapture = it
                 videoCapture = null
+                imageAnalysis = null
             }
-        } else {
-            buildVideoCapture().also {
+
+            CameraMode.VIDEO -> buildVideoCapture().also {
                 videoCapture = it
                 imageCapture = null
+                imageAnalysis = null
+            }
+
+            CameraMode.QR_SCAN -> buildQrImageAnalysis(rotation).also {
+                imageAnalysis = it
+                imageCapture = null
+                videoCapture = null
             }
         }
+    }
+
+    private fun buildQrImageAnalysis(rotation: Int): ImageAnalysis {
+        return ImageAnalysis.Builder()
+            .setTargetRotation(rotation)
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+            .setResolutionSelector(
+                getResolutionSelector(Size(QR_ANALYSIS_WIDTH, QR_ANALYSIS_HEIGHT))
+            )
+            .build()
+            .apply { setAnalyzer(qrAnalysisExecutor, qrCodeAnalyzer) }
     }
 
     private fun buildImageCapture(resolution: Size, rotation: Int): ImageCapture {
@@ -340,10 +393,10 @@ class CameraXPreview(
     private fun setupCameraObservers() {
         listener.setFlashAvailable(camera?.cameraInfo?.hasFlashUnit() ?: false)
         listener.onChangeCamera(isFrontCameraInUse())
-        if (isPhotoCapture) {
-            listener.onInitPhotoMode()
-        } else {
-            listener.onInitVideoMode()
+        when (cameraMode) {
+            CameraMode.PHOTO -> listener.onInitPhotoMode()
+            CameraMode.VIDEO -> listener.onInitVideoMode()
+            CameraMode.QR_SCAN -> listener.onInitQrMode()
         }
         camera?.cameraInfo?.cameraState?.observe(activity) { cameraState ->
             if (cameraState.error == null) {
@@ -466,18 +519,27 @@ class CameraXPreview(
         orientationEventListener.disable()
     }
 
-    override fun isInPhotoMode(): Boolean {
-        return isPhotoCapture
+    override fun onDestroy(owner: LifecycleOwner) {
+        super.onDestroy(owner)
+        qrAnalysisExecutor.shutdown()
+    }
+
+    override fun getCameraMode(): CameraMode {
+        return cameraMode
     }
 
     override fun showChangeResolution() {
-        val selectedResolution = if (isPhotoCapture) {
+        if (cameraMode == CameraMode.QR_SCAN) {
+            return
+        }
+
+        val selectedResolution = if (cameraMode == CameraMode.PHOTO) {
             imageQualityManager.getUserSelectedResolution(cameraSelector).toResolutionOption()
         } else {
             videoQualityManager.getUserSelectedQuality(cameraSelector).toResolutionOption()
         }
 
-        val resolutions = if (isPhotoCapture) {
+        val resolutions = if (cameraMode == CameraMode.PHOTO) {
             imageQualityManager.getSupportedResolutions(cameraSelector)
                 .map { it.toResolutionOption() }
         } else {
@@ -489,10 +551,10 @@ class CameraXPreview(
             listener.showImageSizes(
                 selectedResolution = selectedResolution,
                 resolutions = resolutions,
-                isPhotoCapture = isPhotoCapture,
+                isPhotoCapture = cameraMode == CameraMode.PHOTO,
                 isFrontCamera = isFrontCameraInUse()
             ) { index, changed ->
-                mediaSizeStore.storeSize(isPhotoCapture, isFrontCameraInUse(), index)
+                mediaSizeStore.storeSize(cameraMode == CameraMode.PHOTO, isFrontCameraInUse(), index)
                 if (changed) {
                     currentRecording?.stop()
                     startCamera()
@@ -505,8 +567,10 @@ class CameraXPreview(
 
     private fun toggleResolutions(resolutions: List<ResolutionOption>) {
         if (resolutions.size >= 2) {
-            val currentIndex =
-                mediaSizeStore.getCurrentSizeIndex(isPhotoCapture, isFrontCameraInUse())
+            val currentIndex = mediaSizeStore.getCurrentSizeIndex(
+                cameraMode == CameraMode.PHOTO,
+                isFrontCameraInUse()
+            )
 
             val nextIndex = if (currentIndex >= resolutions.lastIndex) {
                 0
@@ -514,7 +578,7 @@ class CameraXPreview(
                 currentIndex + 1
             }
 
-            mediaSizeStore.storeSize(isPhotoCapture, isFrontCameraInUse(), nextIndex)
+            mediaSizeStore.storeSize(cameraMode == CameraMode.PHOTO, isFrontCameraInUse(), nextIndex)
             currentRecording?.stop()
             startCamera()
         }
@@ -533,7 +597,9 @@ class CameraXPreview(
     }
 
     override fun handleFlashlightClick() {
-        if (isPhotoCapture) {
+        // In QR scan mode (like in video mode) the flash button toggles the torch directly,
+        // which is what you want when scanning codes in the dark.
+        if (cameraMode == CameraMode.PHOTO) {
             listener.showFlashOptions(true)
         } else {
             toggleFlashlight()
@@ -541,7 +607,7 @@ class CameraXPreview(
     }
 
     private fun toggleFlashlight() {
-        val newFlashMode = if (isPhotoCapture) {
+        val newFlashMode = if (cameraMode == CameraMode.PHOTO) {
             when (flashMode) {
                 FLASH_MODE_OFF -> FLASH_MODE_ON
                 FLASH_MODE_ON -> FLASH_MODE_AUTO
@@ -558,7 +624,7 @@ class CameraXPreview(
 
     override fun setFlashlightState(state: Int) {
         var flashState = state
-        if (isPhotoCapture) {
+        if (cameraMode == CameraMode.PHOTO) {
             camera?.cameraControl?.enableTorch(flashState == FLASH_ALWAYS_ON)
         } else {
             camera?.cameraControl?.enableTorch(flashState == FLASH_ON || flashState == FLASH_ALWAYS_ON)
@@ -648,6 +714,10 @@ class CameraXPreview(
         debounceChangeCameraMode(videoModeRunnable)
     }
 
+    override fun initQrMode() {
+        debounceChangeCameraMode(qrModeRunnable)
+    }
+
     private fun debounceChangeCameraMode(cameraModeRunnable: Runnable) {
         val currentTime = System.currentTimeMillis()
         if (currentTime - lastCameraStartTime > CAMERA_MODE_SWITCH_WAIT_TIME) {
@@ -655,6 +725,7 @@ class CameraXPreview(
         } else {
             cameraHandler.removeCallbacks(photoModeRunnable)
             cameraHandler.removeCallbacks(videoModeRunnable)
+            cameraHandler.removeCallbacks(qrModeRunnable)
             cameraHandler.postDelayed(cameraModeRunnable, CAMERA_MODE_SWITCH_WAIT_TIME)
         }
         lastCameraStartTime = currentTime

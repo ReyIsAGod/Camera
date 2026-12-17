@@ -2,18 +2,28 @@ package org.fossify.camera.activities
 
 import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.hardware.SensorManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.CountDownTimer
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.MediaStore
+import android.text.method.ScrollingMovementMethod
+import android.util.Patterns
 import android.view.*
 import android.widget.LinearLayout
 import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.core.view.*
 import androidx.interpolator.view.animation.FastOutSlowInInterpolator
 import androidx.transition.*
@@ -36,6 +46,8 @@ import org.fossify.camera.helpers.*
 import org.fossify.camera.implementations.CameraXInitializer
 import org.fossify.camera.implementations.CameraXPreviewListener
 import org.fossify.camera.interfaces.MyPreview
+import org.fossify.camera.models.CameraMode
+import org.fossify.camera.models.QrScanResult
 import org.fossify.camera.models.ResolutionOption
 import org.fossify.camera.models.TimerMode
 import org.fossify.camera.views.FocusCircleView
@@ -49,9 +61,11 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
         private const val ANIMATION_DURATION = 500L
         private const val PHOTO_MODE_INDEX = 1
         private const val VIDEO_MODE_INDEX = 0
+        private const val QR_MODE_INDEX = 2
         private const val MIN_SWIPE_DISTANCE_X = 100
         private const val TIMER_2_SECONDS = 2001
         private const val SWITCH_CAMERA_ROTATION_ANGLE = 180f
+        private const val QR_VIBRATION_DURATION_MS = 150L
     }
 
     private val binding by viewBinding(ActivityMainBinding::inflate)
@@ -69,23 +83,30 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
     private var mLastHandledOrientation = 0
     private var countDownTimer: CountDownTimer? = null
     private var mOriginalBrightness: Float? = null
+    private var scannedQrResult: QrScanResult? = null
 
     private val tabSelectedListener = object : TabSelectedListener {
         override fun onTabSelected(tab: TabLayout.Tab) {
-            handlePermission(PERMISSION_RECORD_AUDIO) {
-                if (it) {
-                    when (tab.position) {
-                        VIDEO_MODE_INDEX -> mPreview?.initVideoMode()
-                        PHOTO_MODE_INDEX -> mPreview?.initPhotoMode()
-                        else -> throw IllegalStateException("Unsupported tab position ${tab.position}")
-                    }
-                } else {
-                    toast(org.fossify.commons.R.string.no_audio_permissions)
-                    selectPhotoTab()
-                    if (isVideoCaptureIntent()) {
-                        finish()
+            when (tab.position) {
+                // Scanning a code never records audio, so it must not ask for the mic permission.
+                QR_MODE_INDEX -> mPreview?.initQrMode()
+                VIDEO_MODE_INDEX, PHOTO_MODE_INDEX -> handlePermission(PERMISSION_RECORD_AUDIO) {
+                    if (it) {
+                        if (tab.position == VIDEO_MODE_INDEX) {
+                            mPreview?.initVideoMode()
+                        } else {
+                            mPreview?.initPhotoMode()
+                        }
+                    } else {
+                        toast(org.fossify.commons.R.string.no_audio_permissions)
+                        selectPhotoTab()
+                        if (isVideoCaptureIntent()) {
+                            finish()
+                        }
                     }
                 }
+
+                else -> throw IllegalStateException("Unsupported tab position ${tab.position}")
             }
         }
     }
@@ -121,8 +142,9 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
     override fun onResume() {
         super.onResume()
         if (hasStorageAndCameraPermissions()) {
-            val isInPhotoMode = isInPhotoMode()
-            setupPreviewImage(isInPhotoMode)
+            if (!isInQrMode()) {
+                setupPreviewImage(isInPhotoMode())
+            }
             mFocusCircleView.setStrokeColor(getProperPrimaryColor())
             toggleActionButtons(enabled = true)
             mOrientationEventListener.enable()
@@ -180,6 +202,18 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
         }
         binding.cameraModeTab.getTabAt(VIDEO_MODE_INDEX)?.select()
         setTabListener()
+    }
+
+    private fun selectQrTab(triggerListener: Boolean = false) {
+        if (!triggerListener) {
+            removeTabListener()
+        }
+        binding.cameraModeTab.getTabAt(QR_MODE_INDEX)?.select()
+        setTabListener()
+    }
+
+    private fun isInQrMode(): Boolean {
+        return mPreview?.getCameraMode() == CameraMode.QR_SCAN
     }
 
     private fun setTabListener() {
@@ -259,7 +293,7 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
     }
 
     private fun isInPhotoMode(): Boolean {
-        return mPreview?.isInPhotoMode() ?: if (isVideoCaptureIntent()) {
+        return mPreview?.getCameraMode()?.let { it == CameraMode.PHOTO } ?: if (isVideoCaptureIntent()) {
             false
         } else if (isImageCaptureIntent()) {
             true
@@ -402,6 +436,12 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
 
         shutter.setOnClickListener { shutterPressed() }
 
+        qrResultText.movementMethod = ScrollingMovementMethod.getInstance()
+        qrResultOpen.setOnClickListener { openScannedQrContent() }
+        qrResultCopy.setOnClickListener { copyScannedQrContent() }
+        qrResultShare.setOnClickListener { shareScannedQrContent() }
+        qrResultScanAgain.setOnClickListener { resumeQrScanning() }
+
         layoutFlash.apply {
             flashOn.setShadowIcon(R.drawable.ic_flash_on_vector)
             flashOn.setOnClickListener { selectFlashMode(FLASH_ON) }
@@ -493,13 +533,19 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
 
     private fun onSwipeLeft() {
         if (!isThirdPartyIntent() && binding.cameraModeHolder.isVisible()) {
-            selectPhotoTab(triggerListener = true)
+            when (binding.cameraModeTab.selectedTabPosition) {
+                VIDEO_MODE_INDEX -> selectPhotoTab(triggerListener = true)
+                PHOTO_MODE_INDEX -> selectQrTab(triggerListener = true)
+            }
         }
     }
 
     private fun onSwipeRight() {
         if (!isThirdPartyIntent() && binding.cameraModeHolder.isVisible()) {
-            selectVideoTab(triggerListener = true)
+            when (binding.cameraModeTab.selectedTabPosition) {
+                QR_MODE_INDEX -> selectPhotoTab(triggerListener = true)
+                PHOTO_MODE_INDEX -> selectVideoTab(triggerListener = true)
+            }
         }
     }
 
@@ -518,7 +564,9 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
     }
 
     private fun shutterPressed() {
-        if (countDownTimer != null) {
+        if (isInQrMode()) {
+            return
+        } else if (countDownTimer != null) {
             cancelTimer()
         } else if (isInPhotoMode()) {
             val timerMode = config.timerMode
@@ -546,10 +594,15 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
 
     override fun onInitPhotoMode() {
         binding.apply {
+            shutter.beVisible()
             shutter.setImageResource(R.drawable.ic_shutter_animated)
             layoutTop.toggleTimer.beVisible()
             layoutTop.toggleTimer.fadeIn()
+            layoutTop.changeResolution.beVisible()
+            qrScanFrame.beGone()
+            qrScanHint.beGone()
         }
+        hideQrResultPanel()
         closeOptions()
         setupPreviewImage(true)
         selectPhotoTab()
@@ -557,13 +610,167 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
 
     override fun onInitVideoMode() {
         binding.apply {
+            shutter.beVisible()
             shutter.setImageResource(R.drawable.ic_video_rec_animated)
             layoutTop.toggleTimer.fadeOut()
             layoutTop.toggleTimer.beGone()
+            layoutTop.changeResolution.beVisible()
+            qrScanFrame.beGone()
+            qrScanHint.beGone()
         }
+        hideQrResultPanel()
         closeOptions()
         setupPreviewImage(false)
         selectVideoTab()
+    }
+
+    override fun onInitQrMode() {
+        binding.apply {
+            shutter.beInvisible()
+            layoutTop.toggleTimer.fadeOut()
+            layoutTop.toggleTimer.beGone()
+            layoutTop.changeResolution.beGone()
+            qrScanFrame.beVisible()
+            qrScanHint.beVisible()
+        }
+        hideQrResultPanel()
+        closeOptions()
+        selectQrTab()
+    }
+
+    override fun onQrCodeScanned(result: QrScanResult) {
+        if (isDestroyed || isFinishing) {
+            return
+        }
+        scannedQrResult = result
+        vibrateOnQrScan()
+        binding.apply {
+            qrResultFormat.text = result.formatName
+            qrResultText.text = result.text
+            qrResultOpen.beVisibleIf(getOpenableQrUri(result.text) != null)
+            qrResultPanel.beVisible()
+            qrScanHint.beGone()
+        }
+    }
+
+    private fun hideQrResultPanel() {
+        binding.qrResultPanel.beGone()
+        binding.qrScanHint.beVisibleIf(isInQrMode())
+    }
+
+    private fun resumeQrScanning() {
+        scannedQrResult = null
+        hideQrResultPanel()
+        // initQrMode re-arms the analyzer when already bound in QR mode.
+        mPreview?.initQrMode()
+    }
+
+    private fun openScannedQrContent() {
+        val uriString = scannedQrResult?.let { getOpenableQrUri(it.text) } ?: return
+        val uri = uriString.toUri()
+        val viewIntent = Intent(Intent.ACTION_VIEW, uri)
+        if (tryStartQrIntent(viewIntent)) {
+            return
+        }
+
+        val isWebLink = uri.scheme.equals("http", ignoreCase = true) ||
+                uri.scheme.equals("https", ignoreCase = true)
+        if (!isWebLink) {
+            toast(R.string.qr_result_no_app)
+            return
+        }
+
+        // No app claimed the link (e.g. no default browser set on a degoogled ROM):
+        // retry restricted to browsers, then force the system chooser so the user
+        // can still pick a browser instead of just getting an error toast.
+        val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        if (tryStartQrIntent(browserIntent)) {
+            return
+        }
+
+        val chooserIntent = Intent.createChooser(browserIntent, getString(R.string.qr_result_open))
+        if (tryStartQrIntent(chooserIntent)) {
+            return
+        }
+
+        toast(R.string.qr_result_no_browser)
+    }
+
+    // A failed start here only means "try the next fallback", never a user-facing error.
+    @Suppress("SwallowedException", "DEPRECATION")
+    private fun tryStartQrIntent(intent: Intent): Boolean {
+        if (intent.resolveActivity(packageManager) == null) {
+            return false
+        }
+        return try {
+            startActivity(intent)
+            true
+        } catch (e: ActivityNotFoundException) {
+            false
+        }
+    }
+
+    private fun copyScannedQrContent() {
+        val result = scannedQrResult ?: return
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.qr_result_clip_label), result.text))
+        toast(R.string.qr_result_copied)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun shareScannedQrContent() {
+        val result = scannedQrResult ?: return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, result.text)
+        }
+        val chooserIntent = Intent.createChooser(shareIntent, getString(R.string.qr_result_share))
+        if (chooserIntent.resolveActivity(packageManager) != null) {
+            startActivity(chooserIntent)
+        } else {
+            toast(R.string.qr_result_no_app)
+        }
+    }
+
+    /**
+     * Returns an openable URI for [text], or null when the content is not a link/phone/mail the
+     * user can be handed off to another app. Only a small allowlist of schemes is opened —
+     * scanned codes are untrusted input, so arbitrary schemes must never become intents.
+     */
+    private fun getOpenableQrUri(text: String): String? {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) {
+            return null
+        }
+        return when (trimmed.toUri().scheme?.lowercase()) {
+            "http", "https", "tel", "mailto" -> trimmed
+            null -> if (Patterns.WEB_URL.matcher(trimmed).matches()) {
+                "https://$trimmed"
+            } else {
+                null
+            }
+
+            else -> null
+        }
+    }
+
+    private fun vibrateOnQrScan() {
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(VIBRATOR_SERVICE) as? Vibrator
+            }
+            vibrator?.vibrate(
+                VibrationEffect.createOneShot(
+                    QR_VIBRATION_DURATION_MS,
+                    VibrationEffect.DEFAULT_AMPLITUDE
+                )
+            )
+        }
     }
 
     private fun setupPreviewImage(isPhoto: Boolean) {
@@ -597,7 +804,11 @@ class MainActivity : SimpleActivity(), PhotoProcessor.MediaSavedListener, Camera
     }
 
     private fun hasStorageAndCameraPermissions(): Boolean {
-        return if (isInPhotoMode()) hasPhotoModePermissions() else hasVideoModePermissions()
+        return when {
+            isInQrMode() -> hasPermission(PERMISSION_CAMERA)
+            isInPhotoMode() -> hasPhotoModePermissions()
+            else -> hasVideoModePermissions()
+        }
     }
 
     private fun hasPhotoModePermissions(): Boolean {
